@@ -166,3 +166,32 @@ if __name__ == "__main__":
             plt.title(f"Ep {ep}, F {t}")
             plt.axis("off")
     plt.show()
+
+@dataclass
+class LatentData:
+    """Latents produits par `train/encode.py`."""
+
+    mu: np.ndarray  # (E, T, z_dim) float32
+    logvar: np.ndarray  # (E, T, z_dim) float32
+    states: np.ndarray  # (E, T, 6) float32
+    scene_ids: np.ndarray  # (E,) int64
+    seeds: np.ndarray  # (E,) uint32
+    scene_names: list[str]
+    info: dict
+
+    def __len__(self) -> int:
+        return len(self.mu)
+
+
+def load_latents(path: str | Path) -> LatentData:
+    with np.load(path) as z:
+        info = json.loads(str(z["info"]))
+        return LatentData(
+            mu=z["mu"],
+            logvar=z["logvar"],
+            states=z["states"],
+            scene_ids=z["scene_ids"],
+            seeds=z["seeds"],
+            scene_names=info["scene_names"],
+            info=info,
+        )
