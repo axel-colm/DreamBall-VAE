@@ -3,7 +3,7 @@
 Usage :
     python -m dreamball.data.generate --split train --episodes 1000
     python -m dreamball.data.generate --split val --episodes 100
-    python -m dreamball.data.generate --split test --episodes 100 --scenes pegs
+    python -m dreamball.data.generate --split test --episodes 100
 
 Organisation sur disque :
     data/raw/

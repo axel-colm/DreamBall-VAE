@@ -11,10 +11,12 @@ Le projet suit l'approche *World Models* (Ha & Schmidhuber, 2018) :
 ## État d'avancement
 
 - [x] Environnement physique 2D procédural (5 types de scènes)
-- [ ] Génération du dataset
-- [ ] VAE
-- [ ] Modèle de dynamique
-- [ ] Rêve et évaluation (dérive de la position selon l'horizon, généralisation à des scènes jamais vues)
+- [x] Génération du dataset
+- [x] VAE
+- [x] Encodage du dataset en latents
+- [ ] Modèle de dynamique : GRU déterministe et tête MDN écrits, pas encore fidèles au papier (la balle disparaît dans le rêve)
+- [x] Évaluation du rêve : dérive selon l'horizon, par scène, avec références VAE et balle immobile
+- [ ] Généralisation à des scènes jamais vues
 
 ## Installation
 
@@ -71,10 +73,29 @@ python src/dreamball/environment/demo.py
 
 Ce script génère `outputs/demo_scenes.gif`, qui montre un épisode de chaque scène côte à côte.
 
+## Pipeline
+
+```bash
+python -m dreamball.data.generate --split train --episodes 1000   # puis val et test (100 épisodes)
+python -m dreamball.train.train_vae                                # checkpoints/vae/
+python -m dreamball.train.encode                                   # data/latents/<split>.npz
+python -m dreamball.train.train_dynamics                           # checkpoints/dynamics/ (--mdn 5 : tête MDN)
+python -m dreamball.eval.evaluate --dynamics checkpoints/dynamics/best.pt   # outputs/eval/
+```
+
+L'évaluation fait rêver le modèle depuis 8 frames réelles jusqu'à la fin de chaque épisode
+du split test, décode chaque latent rêvé et compare le centroïde de la balle à la vraie
+position. Elle produit `metrics.json`, `curves.png` (balle perdue, précision à 5 px et
+erreur médiane selon l'horizon) et `dreams.png`.
+
 ## Structure
 
 ```
 src/dreamball/
+├── data/              # génération du dataset, chargement des épisodes et des latents
+├── models/            # vae.py, dynamics.py (GRU, tête déterministe ou MDN)
+├── train/             # train_vae.py, encode.py, train_dynamics.py
+├── eval/              # evaluate.py : rêve sur le split test et métriques
 └── environment/
     ├── engine.py      # wrapper pymunk : Space, balle, segments, pegs
     ├── scene.py       # description d'une scène (données pures)
