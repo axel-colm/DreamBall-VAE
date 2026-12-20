@@ -16,10 +16,21 @@ Deux têtes possibles (`n_mixtures`) :
 
 Les moyennes sont exprimées en Δz par rapport à z_t : le décor (statique) a Δz ≈ 0.
 L'état caché h du GRU est la mémoire : c'est lui qui accumule la vitesse de la balle.
+
+Configuration « papier » (`DynamicsConfig.paper()`), fidèle à la MDN-RNN de World Models
+(Ha & Schmidhuber 2018, code de référence : hardmaru/WorldModelsExperiments, carracing/rnn) :
+
+    z_t -> LSTM 256 -> Linear -> mélange de 5 gaussiennes PAR DIMENSION de z_{t+1}
+
+- `cell="lstm"`, 1 couche, 256 unités, sans projection d'entrée ni MLP de sortie ;
+- `mixture="per_dim"` : chaque dimension a son propre mélange (logits, moyennes, sigmas) ;
+- `residual=False` : les moyennes prédisent z_{t+1} directement, pas Δz.
+Seule différence restante dans le modèle : log σ est borné à [-6, 2] pour la stabilité.
 """
 
 import math
 from dataclasses import asdict, dataclass
+from typing import Literal
 
 import torch
 import torch.nn.functional as F
@@ -34,6 +45,26 @@ class DynamicsConfig:
     hidden: int = 512
     num_layers: int = 2
     n_mixtures: int = 0  # 0 = déterministe
+    cell: Literal["gru", "lstm"] = "gru"
+    input_proj: bool = True  # Linear + SiLU avant le RNN
+    head_mlp: bool = True  # MLP caché avant la tête (sinon une seule couche linéaire)
+    residual: bool = True  # les moyennes prédisent Δz (sinon z_{t+1} directement)
+    mixture: Literal["shared", "per_dim"] = "shared"  # une composante pour tout z, ou une par dimension
+
+    @classmethod
+    def paper(cls, z_dim: int, n_mixtures: int = 5) -> "DynamicsConfig":
+        """MDN-RNN de World Models (CarRacing) : LSTM 256, 5 gaussiennes par dimension."""
+        return cls(
+            z_dim=z_dim,
+            hidden=256,
+            num_layers=1,
+            n_mixtures=n_mixtures,
+            cell="lstm",
+            input_proj=False,
+            head_mlp=False,
+            residual=False,
+            mixture="per_dim",
+        )
 
 
 class Dynamics(nn.Module):
@@ -41,11 +72,22 @@ class Dynamics(nn.Module):
         super().__init__()
         self.cfg = cfg
         K, D = cfg.n_mixtures, cfg.z_dim
-        out_dim = D if K == 0 else K + 2 * K * D  # logits + moyennes + log sigmas
+        if K == 0:
+            out_dim = D
+        elif cfg.mixture == "shared":
+            out_dim = K + 2 * K * D  # logits + moyennes + log sigmas
+        else:
+            out_dim = 3 * K * D  # pour chaque dimension : K logits, K moyennes, K log sigmas
 
-        self.inp = nn.Sequential(nn.Linear(D, cfg.hidden), nn.SiLU())
-        self.gru = nn.GRU(cfg.hidden, cfg.hidden, cfg.num_layers, batch_first=True)
-        self.head = nn.Sequential(nn.Linear(cfg.hidden, cfg.hidden), nn.SiLU(), nn.Linear(cfg.hidden, out_dim))
+        self.inp = nn.Sequential(nn.Linear(D, cfg.hidden), nn.SiLU()) if cfg.input_proj else nn.Identity()
+        rnn_in = cfg.hidden if cfg.input_proj else D
+        rnn_cls = {"gru": nn.GRU, "lstm": nn.LSTM}[cfg.cell]
+        # Nom du module = type de cellule : les anciens checkpoints (clés « gru.* ») restent lisibles
+        self.add_module(cfg.cell, rnn_cls(rnn_in, cfg.hidden, cfg.num_layers, batch_first=True))
+        if cfg.head_mlp:
+            self.head = nn.Sequential(nn.Linear(cfg.hidden, cfg.hidden), nn.SiLU(), nn.Linear(cfg.hidden, out_dim))
+        else:
+            self.head = nn.Sequential(nn.Linear(cfg.hidden, out_dim))
         if K == 0:
             # Au départ : Δz = 0 (« rien ne bouge »)
             nn.init.zeros_(self.head[-1].weight)
@@ -62,21 +104,33 @@ class Dynamics(nn.Module):
 
     # ------------------------------------------------------------------ briques
 
-    def core(self, z_seq: torch.Tensor, h: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
-        """(B, L, D) -> sorties GRU (B, L, hidden), état h."""
-        return self.gru(self.inp(z_seq), h)
+    @property
+    def rnn(self) -> nn.Module:
+        return getattr(self, self.cfg.cell)
+
+    def core(self, z_seq: torch.Tensor, h=None) -> tuple[torch.Tensor, object]:
+        """(B, L, D) -> sorties RNN (B, L, hidden), état h (tenseur pour GRU, couple pour LSTM)."""
+        return self.rnn(self.inp(z_seq), h)
 
     def head_params(self, out: torch.Tensor, z: torch.Tensor) -> dict[str, torch.Tensor]:
         """Paramètres de la distribution de z_{t+1}, à partir de la sortie GRU et de z_t."""
         raw = self.head(out)
+        base = z if self.cfg.residual else torch.zeros_like(z)
         if not self.is_mdn:
-            return {"mean": z + raw}
+            return {"mean": base + raw}
         K, D = self.cfg.n_mixtures, self.cfg.z_dim
+        if self.cfg.mixture == "per_dim":
+            logits, means, log_sigma = raw.view(*raw.shape[:-1], D, 3 * K).split(K, dim=-1)
+            return {
+                "logits": logits,  # (..., D, K)
+                "means": base.unsqueeze(-1) + means,  # (..., D, K)
+                "log_sigma": log_sigma.clamp(LOG_SIGMA_MIN, LOG_SIGMA_MAX),
+            }
         logits, means, log_sigma = raw.split([K, K * D, K * D], dim=-1)
         shape = (*raw.shape[:-1], K, D)
         return {
             "logits": logits,  # (..., K)
-            "means": z.unsqueeze(-2) + means.view(shape),  # (..., K, D)
+            "means": base.unsqueeze(-2) + means.view(shape),  # (..., K, D)
             "log_sigma": log_sigma.view(shape).clamp(LOG_SIGMA_MIN, LOG_SIGMA_MAX),
         }
 
@@ -84,8 +138,14 @@ class Dynamics(nn.Module):
         """MSE (déterministe) ou -log vraisemblance du mélange, moyennée par dimension."""
         if not self.is_mdn:
             return F.mse_loss(params["mean"], target)
-        y = target.unsqueeze(-2)  # (..., 1, D)
         log_sigma = params["log_sigma"]
+        if self.cfg.mixture == "per_dim":
+            # Un mélange par dimension, comme le papier : moyenne sur toutes les dimensions
+            y = target.unsqueeze(-1)  # (..., D, 1)
+            log_prob = -0.5 * (((y - params["means"]) / log_sigma.exp()) ** 2 + 2 * log_sigma + math.log(2 * math.pi))
+            log_prob = log_prob + F.log_softmax(params["logits"], dim=-1)  # (..., D, K)
+            return -torch.logsumexp(log_prob, dim=-1).mean()
+        y = target.unsqueeze(-2)  # (..., 1, D)
         # log N(y ; m, s) par dimension, sommé sur D : log-densité de chaque composante
         log_prob = -0.5 * (((y - params["means"]) / log_sigma.exp()) ** 2 + 2 * log_sigma + math.log(2 * math.pi))
         log_prob = log_prob.sum(-1) + F.log_softmax(params["logits"], dim=-1)  # (..., K)
@@ -104,6 +164,11 @@ class Dynamics(nn.Module):
             k = logits.argmax(-1)
         else:
             k = torch.distributions.Categorical(logits=logits / temperature).sample()
+        if self.cfg.mixture == "per_dim":
+            # Une composante tirée par dimension (k : (..., D))
+            mean = means.gather(-1, k.unsqueeze(-1)).squeeze(-1)
+            sigma = log_sigma.gather(-1, k.unsqueeze(-1)).squeeze(-1).exp()
+            return mean + sigma * torch.randn_like(mean) * math.sqrt(temperature)
         idx = k[..., None, None].expand(*k.shape, 1, means.shape[-1])
         mean = means.gather(-2, idx).squeeze(-2)
         sigma = log_sigma.gather(-2, idx).squeeze(-2).exp()
@@ -111,9 +176,7 @@ class Dynamics(nn.Module):
 
     # ------------------------------------------------------------------ usage
 
-    def step(
-        self, z: torch.Tensor, h: torch.Tensor | None = None
-    ) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
+    def step(self, z: torch.Tensor, h=None) -> tuple[dict[str, torch.Tensor], object]:
         """Un pas : z_t (B, D) -> paramètres de z_{t+1}, nouvel état h."""
         out, h = self.core(z.unsqueeze(1), h)
         return self.head_params(out[:, 0], z), h
