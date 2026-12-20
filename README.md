@@ -80,6 +80,7 @@ python -m dreamball.data.generate --split train --episodes 1000   # puis val et 
 python -m dreamball.train.train_vae                                # checkpoints/vae/
 python -m dreamball.train.encode                                   # data/latents/<split>.npz
 python -m dreamball.train.train_dynamics                           # checkpoints/dynamics/ (--mdn 5 : tête MDN)
+python -m dreamball.train.train_dynamics --paper                   # MDN-RNN fidèle au papier
 python -m dreamball.eval.evaluate --dynamics checkpoints/dynamics/best.pt   # outputs/eval/
 ```
 
@@ -87,6 +88,10 @@ L'évaluation fait rêver le modèle depuis 8 frames réelles jusqu'à la fin de
 du split test, décode chaque latent rêvé et compare le centroïde de la balle à la vraie
 position. Elle produit `metrics.json`, `curves.png` (balle perdue, précision à 5 px et
 erreur médiane selon l'horizon) et `dreams.png`.
+
+Les expériences, leurs commandes et leurs résultats sont consignés dans
+[EXPERIMENTS.md](EXPERIMENTS.md), avec la liste des écarts au papier et le drapeau qui
+contrôle chacun.
 
 ## Structure
 
